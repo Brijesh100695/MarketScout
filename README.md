@@ -85,7 +85,7 @@ Automated tests use isolated/mock fixtures where a provider request would consum
 ## Known limitations and submission evidence
 
 - SQLite checkpoints are appropriate for a single local backend process. Render free-tier storage is ephemeral; use durable managed storage for multi-instance or production deployment.
-- The included report schema does not yet provide salary percentiles, pay-period normalization, skill aliases, per-insight confidence/support counts, or large-dataset `Send` batching. See `docs/JOVEO_ASSESSMENT_AUDIT.md` for the evidence-based compliance matrix.
+- The report computes disclosure coverage and salary average, median, P25, and P75 only for a single known currency and pay period. Adzuna's normalized schema does not reliably provide a pay period, so those aggregates and the recommended salary band remain unavailable when it is unknown or mixed. The brief includes deterministic confidence/support evidence and one demand-only hiring outlook. Large-dataset `Send` batching is not implemented; see `docs/JOVEO_ASSESSMENT_AUDIT.md` for the evidence-based compliance matrix.
 - `samples/` must contain two reviewed, genuine completed artifacts before submission: one clear request that skipped clarification and one ambiguous request with its actual interrupt/resume record. Do not create or commit fabricated reports.
 - Never publish `.env`, SQLite checkpoint/cache data, or the confidential assessment PDF.
 

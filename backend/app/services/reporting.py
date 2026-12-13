@@ -10,10 +10,12 @@ from typing import Any
 
 from app.agent.llm import GeminiConfigurationError, GeminiStructuredOutputError, invoke_structured
 from app.agent.schemas import (
+    EvidenceBackedInsight,
     JobPosting,
     MarketAnalysis,
     MarketBrief,
     MarketBriefDraft,
+    RecommendedSalaryBand,
     SalaryStatistics,
     SearchPlan,
 )
@@ -67,6 +69,79 @@ def _percentile(values: list[float], fraction: float) -> float:
     return values[lower] + (values[upper] - values[lower]) * (position - lower)
 
 
+def _confidence_for_support(supporting_postings: int, total_postings: int) -> str:
+    """Make confidence reproducible from evidence breadth, not LLM wording."""
+
+    if total_postings and supporting_postings >= 5 and supporting_postings / total_postings >= 0.5:
+        return "High"
+    if supporting_postings >= 3:
+        return "Medium"
+    return "Low"
+
+
+def _evidence_backed_insights(analysis: MarketAnalysis) -> list[EvidenceBackedInsight]:
+    """Produce concise observations which can be traced to counted postings."""
+
+    total = analysis.total_unique_jobs
+    insights: list[EvidenceBackedInsight] = []
+    if analysis.top_skills:
+        skill = analysis.top_skills[0]
+        support = int(skill["count"])
+        insights.append(
+            EvidenceBackedInsight(
+                statement=(
+                    f"{skill['name']} appears in {support} of {total} analyzed job posting(s)."
+                ),
+                confidence=_confidence_for_support(support, total),
+                supporting_postings=support,
+            )
+        )
+    if analysis.top_companies:
+        company = analysis.top_companies[0]
+        support = int(company["count"])
+        insights.append(
+            EvidenceBackedInsight(
+                statement=(
+                    f"{company['name']} appears in {support} of {total} analyzed job posting(s)."
+                ),
+                confidence=_confidence_for_support(support, total),
+                supporting_postings=support,
+            )
+        )
+    salary = analysis.salary_statistics
+    if salary.count:
+        insights.append(
+            EvidenceBackedInsight(
+                statement=(
+                    f"{salary.count} of {total} analyzed posting(s) disclose a salary value "
+                    f"({salary.disclosure_percentage}%)."
+                ),
+                confidence=_confidence_for_support(salary.count, total),
+                supporting_postings=salary.count,
+            )
+        )
+    return insights
+
+
+def _hiring_outlook(total_postings: int) -> tuple[str, str]:
+    """Return one bounded, demand-only outlook without claiming supply evidence."""
+
+    if total_postings >= 15:
+        outlook = "Favourable"
+        evidence = "a larger advertised-demand sample was observed"
+    elif total_postings >= 5:
+        outlook = "Competitive"
+        evidence = "a limited but non-trivial advertised-demand sample was observed"
+    else:
+        outlook = "Hard to fill"
+        evidence = "fewer than five validated postings were observed for the constrained search"
+    return (
+        outlook,
+        f"Directional inference only: {evidence} ({total_postings} posting(s)); "
+        "the Jobs API does not measure candidate supply or time-to-hire.",
+    )
+
+
 def analyze_postings(postings: list[dict[str, Any]]) -> MarketAnalysis:
     normalized = [JobPosting.model_validate(posting) for posting in postings]
     skills: Counter[str] = Counter()
@@ -77,6 +152,7 @@ def analyze_postings(postings: list[dict[str, Any]]) -> MarketAnalysis:
     experience: Counter[str] = Counter()
     salary_values: list[float] = []
     currencies: Counter[str] = Counter()
+    salary_periods: Counter[str] = Counter()
     for posting in normalized:
         text = f"{posting.title} {posting.description}"
         skills.update(_skills_for_posting(text))
@@ -95,10 +171,17 @@ def analyze_postings(postings: list[dict[str, Any]]) -> MarketAnalysis:
             salary_values.append(sum(values) / len(values))
             if posting.currency:
                 currencies[posting.currency] += 1
+            if posting.salary_period:
+                salary_periods[posting.salary_period] += 1
     currency_is_consistent = len(currencies) == 1 and sum(currencies.values()) == len(salary_values)
-    comparable_salaries = sorted(salary_values) if currency_is_consistent else []
+    period_is_consistent = (
+        len(salary_periods) == 1 and sum(salary_periods.values()) == len(salary_values)
+    )
+    salaries_are_comparable = currency_is_consistent and period_is_consistent
+    comparable_salaries = sorted(salary_values) if salaries_are_comparable else []
     salary = SalaryStatistics(
         count=len(salary_values),
+        comparable_count=len(comparable_salaries),
         disclosure_percentage=round((len(salary_values) / len(normalized)) * 100, 2)
         if normalized
         else 0.0,
@@ -115,6 +198,7 @@ def analyze_postings(postings: list[dict[str, Any]]) -> MarketAnalysis:
         minimum=min(comparable_salaries) if comparable_salaries else None,
         maximum=max(comparable_salaries) if comparable_salaries else None,
         currency=currencies.most_common(1)[0][0] if currency_is_consistent else None,
+        pay_period=salary_periods.most_common(1)[0][0] if period_is_consistent else None,
     )
     return MarketAnalysis(
         total_unique_jobs=len(normalized),
@@ -145,8 +229,9 @@ def build_market_brief(
         "Missing salary values are excluded from salary statistics; no salary values are inferred.",
         (
             "Salary statistics are shown only when all disclosed salary records share one "
-            "known currency; pay periods are not normalized because Adzuna does not provide "
-            "a reliable period field in this schema."
+            "known currency and one known pay period. Adzuna does not provide a reliable "
+            "period field in this schema, so incompatible or unknown periods are excluded "
+            "from averages, percentiles, and recommended salary bands."
         ),
     ]
     qualitative: MarketBriefDraft | None = None
@@ -184,11 +269,39 @@ def build_market_brief(
     if qualitative:
         limitations.extend(qualitative.limitations)
     sources = [posting.get("source_url") for posting in postings if posting.get("source_url")]
+    salary = analysis.salary_statistics
+    salary_band = None
+    if (
+        salary.comparable_count >= 3
+        and salary.percentile_25 is not None
+        and salary.percentile_75 is not None
+        and salary.currency
+        and salary.pay_period
+    ):
+        salary_band = RecommendedSalaryBand(
+            minimum=salary.percentile_25,
+            maximum=salary.percentile_75,
+            currency=salary.currency,
+            pay_period=salary.pay_period,
+            supporting_postings=salary.comparable_count,
+        )
+    suggested_title = analysis.common_titles[0]["name"] if analysis.common_titles else None
+    hiring_outlook, hiring_outlook_reason = _hiring_outlook(analysis.total_unique_jobs)
     brief = MarketBrief(
         research_request=original_request,
         generated_at=datetime.now(UTC),
         search_plan=SearchPlan.model_validate(search_plan),
         observed_analysis=analysis,
+        evidence_backed_insights=_evidence_backed_insights(analysis),
+        recommended_job_title=suggested_title,
+        recommended_salary_band=salary_band,
+        hiring_outlook=hiring_outlook,
+        hiring_outlook_reason=hiring_outlook_reason,
+        confidence_methodology=(
+            "Confidence reflects supporting-posting breadth: High requires at least five "
+            "postings and 50% of the analyzed sample; Medium requires at least three; "
+            "otherwise Low. It is not a claim about the wider labour market."
+        ),
         market_summary=qualitative.market_summary if qualitative else None,
         demand_signals=qualitative.demand_signals if qualitative else [],
         recommendations=qualitative.recommendations if qualitative else [],
@@ -219,13 +332,55 @@ def render_markdown(brief: MarketBrief) -> str:
         f"- Unique jobs analyzed: {analysis.total_unique_jobs}",
         f"- Companies identified: {analysis.companies_identified}",
         f"- Salary records available: {analysis.salary_statistics.count}",
+        f"- Salary disclosure: {analysis.salary_statistics.disclosure_percentage}%",
     ]
-    if analysis.salary_statistics.average is not None:
-        average_salary = (
-            f"- Average reported salary: {analysis.salary_statistics.average} "
-            f"{analysis.salary_statistics.currency or ''}"
+    salary = analysis.salary_statistics
+    if salary.average is not None:
+        currency_period = f"{salary.currency} per {salary.pay_period}"
+        lines.extend(
+            [
+                f"- Average reported salary: {salary.average} {currency_period}",
+                f"- Median reported salary: {salary.median} {currency_period}",
+                f"- P25 reported salary: {salary.percentile_25} {currency_period}",
+                f"- P75 reported salary: {salary.percentile_75} {currency_period}",
+                f"- Reported salary range: {salary.minimum}–{salary.maximum} {currency_period}",
+            ]
         )
-        lines.append(average_salary.rstrip())
+    elif salary.count:
+        lines.append(
+            "- Comparable salary statistics: Not available because currency or pay period "
+            "is mixed or unknown."
+        )
+    lines.extend(
+        [
+            "",
+            "## Hiring assessment",
+            "",
+            f"- Suggested job title: {brief.recommended_job_title or 'Not available'}",
+            (
+                "- Recommended salary band: "
+                f"{brief.recommended_salary_band.minimum}–{brief.recommended_salary_band.maximum} "
+                f"{brief.recommended_salary_band.currency} per "
+                f"{brief.recommended_salary_band.pay_period} "
+                f"(supported by {brief.recommended_salary_band.supporting_postings} postings)"
+                if brief.recommended_salary_band
+                else "- Recommended salary band: Not available; comparable salary values and a "
+                "known pay period are required."
+            ),
+            f"- Hiring outlook: {brief.hiring_outlook}",
+            f"- Directional reason: {brief.hiring_outlook_reason}",
+        ]
+    )
+    lines.extend(["", "## Evidence-backed insights", ""])
+    if brief.evidence_backed_insights:
+        lines.extend(
+            "- "
+            f"{insight.statement} Confidence: {insight.confidence}; "
+            f"supporting postings: {insight.supporting_postings}."
+            for insight in brief.evidence_backed_insights
+        )
+    else:
+        lines.append("- Not available")
     if brief.market_summary:
         lines.extend(["", "## Gemini interpretation", "", brief.market_summary])
     observed_sections = (

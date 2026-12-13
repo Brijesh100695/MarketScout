@@ -9,7 +9,7 @@ from app.agent import nodes
 from app.agent.schemas import JobsSearchInput
 from app.config import Settings
 from app.services.adzuna import AdzunaClient, JobsApiError, JobsCache
-from app.services.reporting import analyze_postings
+from app.services.reporting import analyze_postings, build_market_brief, render_markdown
 
 
 class FakeResponse:
@@ -193,6 +193,7 @@ def test_analysis_calculates_percentiles_only_for_one_known_currency():
                 "salary_min": value,
                 "salary_max": value,
                 "currency": "INR",
+                "salary_period": "annual",
             }
             for value in (100, 200, 300, 400)
         ]
@@ -203,3 +204,76 @@ def test_analysis_calculates_percentiles_only_for_one_known_currency():
     assert salary.median == 250
     assert salary.percentile_25 == 175
     assert salary.percentile_75 == 325
+    assert salary.pay_period == "annual"
+
+
+def test_market_brief_has_traceable_insights_and_consistent_salary_exports(monkeypatch):
+    """Strict brief additions are derived from evidence, not a language-model assertion."""
+
+    monkeypatch.setattr("app.services.reporting.invoke_structured", lambda *_args, **_kwargs: None)
+    postings = [
+        {
+            "job_id": str(value),
+            "title": "Python Developer",
+            "company": "Example Co",
+            "description": "Python and PostgreSQL",
+            "salary_min": value,
+            "salary_max": value,
+            "currency": "INR",
+            "salary_period": "annual",
+            "source_url": f"https://example.test/{value}",
+        }
+        for value in (100, 200, 300, 400, 500)
+    ]
+    analysis = analyze_postings(postings)
+    brief, _warnings = build_market_brief(
+        original_request="Analyze Python developers in Bengaluru.",
+        search_plan={"query": "python developer", "country": "in"},
+        analysis=analysis,
+        postings=postings,
+        warnings=[],
+    )
+    markdown = render_markdown(brief)
+
+    assert brief.recommended_job_title == "Python Developer"
+    assert brief.recommended_salary_band is not None
+    assert brief.recommended_salary_band.minimum == 200
+    assert brief.recommended_salary_band.maximum == 400
+    assert brief.hiring_outlook == "Competitive"
+    assert all(insight.confidence == "High" for insight in brief.evidence_backed_insights)
+    assert all(insight.supporting_postings == 5 for insight in brief.evidence_backed_insights)
+    assert '"percentile_25":200.0' in brief.model_dump_json()
+    assert "Median reported salary: 300.0 INR per annual" in markdown
+    assert "P25 reported salary: 200.0 INR per annual" in markdown
+    assert "P75 reported salary: 400.0 INR per annual" in markdown
+    assert "Salary disclosure: 100.0%" in markdown
+    assert "Hiring outlook: Competitive" in markdown
+    assert "Confidence: High; supporting postings: 5." in markdown
+
+
+def test_unknown_salary_period_is_not_aggregated_or_recommended(monkeypatch):
+    monkeypatch.setattr("app.services.reporting.invoke_structured", lambda *_args, **_kwargs: None)
+    postings = [
+        {
+            "job_id": str(value),
+            "title": "Python Developer",
+            "salary_min": value,
+            "salary_max": value,
+            "currency": "INR",
+        }
+        for value in (100, 200, 300)
+    ]
+    analysis = analyze_postings(postings)
+    brief, _warnings = build_market_brief(
+        original_request="Analyze Python developers.",
+        search_plan={"query": "python developer", "country": "in"},
+        analysis=analysis,
+        postings=postings,
+        warnings=[],
+    )
+
+    assert analysis.salary_statistics.disclosure_percentage == 100
+    assert analysis.salary_statistics.median is None
+    assert analysis.salary_statistics.pay_period is None
+    assert brief.recommended_salary_band is None
+    assert "pay period" in brief.data_limitations[2]

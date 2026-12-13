@@ -49,6 +49,24 @@ class MarketBriefDraft(BaseModel):
     limitations: list[str] = Field(default_factory=list, max_length=8)
 
 
+class EvidenceBackedInsight(BaseModel):
+    """A deterministic observation with visible support and bounded confidence."""
+
+    statement: str = Field(min_length=1, max_length=600)
+    confidence: Literal["High", "Medium", "Low"]
+    supporting_postings: int = Field(ge=0)
+
+
+class RecommendedSalaryBand(BaseModel):
+    """A source-backed middle salary band; absent when pay data is incomparable."""
+
+    minimum: float
+    maximum: float
+    currency: str
+    pay_period: Literal["annual", "monthly", "hourly"]
+    supporting_postings: int = Field(ge=3)
+
+
 class JobPosting(BaseModel):
     """Normalized, source-preserving public job listing."""
 
@@ -60,6 +78,8 @@ class JobPosting(BaseModel):
     salary_min: float | None = None
     salary_max: float | None = None
     currency: str | None = None
+    # Adzuna's normalized response normally cannot establish this reliably.
+    salary_period: Literal["annual", "monthly", "hourly"] | None = None
     employment_type: str | None = None
     posting_date: str | None = None
     source_url: str | None = None
@@ -68,6 +88,7 @@ class JobPosting(BaseModel):
 
 class SalaryStatistics(BaseModel):
     count: int = 0
+    comparable_count: int = 0
     disclosure_percentage: float = 0.0
     average: float | None = None
     median: float | None = None
@@ -76,6 +97,7 @@ class SalaryStatistics(BaseModel):
     minimum: float | None = None
     maximum: float | None = None
     currency: str | None = None
+    pay_period: Literal["annual", "monthly", "hourly"] | None = None
 
 
 class MarketAnalysis(BaseModel):
@@ -97,6 +119,14 @@ class MarketBrief(BaseModel):
     generated_at: datetime
     search_plan: SearchPlan
     observed_analysis: MarketAnalysis
+    evidence_backed_insights: list[EvidenceBackedInsight] = Field(
+        default_factory=list, max_length=8
+    )
+    recommended_job_title: str | None = None
+    recommended_salary_band: RecommendedSalaryBand | None = None
+    hiring_outlook: Literal["Favourable", "Competitive", "Hard to fill"]
+    hiring_outlook_reason: str = Field(min_length=1, max_length=600)
+    confidence_methodology: str
     market_summary: str | None = None
     demand_signals: list[str] = Field(default_factory=list)
     recommendations: list[str] = Field(default_factory=list)
