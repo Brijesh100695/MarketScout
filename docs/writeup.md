@@ -1,17 +1,23 @@
-# MarketScout architecture write-up
+# MarketScout technical write-up
 
-## Architecture
+## 1. Architecture
 
-MarketScout is a React/Vite dashboard over FastAPI. The backend compiles a LangGraph `StateGraph` in `backend/app/agent/graph.py` with a JSON-serializable `ResearchState` from `state.py`. SQLite stores LangGraph checkpoints by `thread_id`; a separate SQLite session registry stores only presentation metadata. Gemini provides structured request understanding, plan generation, tool selection, and qualitative report wording. The Adzuna adapter is a real LangChain tool; Python computes factual counts and salary statistics before the Pydantic `MarketBrief` is rendered into JSON and Markdown from the same object.
+MarketScout is a lightweight talent-market research application. The React and TypeScript frontend provides research, clarification, approval, history, workflow, insight, and report views. It talks only to FastAPI, so browser code never receives provider credentials. FastAPI creates a LangGraph `StateGraph` around a JSON-serializable `TypedDict` state carrying requirements, plan, postings, retry count, warnings, analysis, and report.
 
-## Human-in-the-loop
+The graph uses explicit nodes and conditional edges for understanding, clarification, planning, approval, retrieval, validation, refinement, analysis, and reporting. LangChain uses Gemini for structured extraction, plan generation, tool selection, and qualitative interpretation. Adzuna is a real LangChain `@tool` bound to Gemini before fetching. Its adapter normalizes records, caches responses, tracks quota, and preserves source URLs. SQLite `SqliteSaver` persists checkpoints by `thread_id`; a separate registry holds presentation metadata. Python computes factual metrics, while the Pydantic `MarketBrief` produces matching JSON and Markdown exports.
 
-`clarify_requirements` and `approve_search_plan` call LangGraph `interrupt()` before external search work. The browser submits answers to FastAPI’s resume endpoint, which calls `Command(resume=...)` with the original `thread_id`. Therefore a refresh or backend recreation resumes the same checkpoint instead of creating a second research execution. Search-plan approval is a quota-control checkpoint and supports constrained editing.
+## 2. Human-in-the-loop
 
-## Failure modes
+For vague requests, intake identifies missing role, location, or experience information and creates at most three targeted questions. The clarification node calls LangGraph `interrupt()`, creating a durable pause rather than frontend-only state. FastAPI resumes the same checkpoint with `Command(resume=...)` and the original `thread_id`, so refreshes and backend recreation recover the session. Blank answers route back to clarification instead of silently producing a broad plan.
 
-Missing credentials stop at configuration-required; invalid tool/model/API responses become sanitized state errors; Adzuna cache and call tracking protect the small test quota; retries are capped at two. A result set below the configured minimum produces a partial-report warning. Job descriptions are untrusted and only sanitized excerpts are given to Gemini. SQLite is appropriate for this single-machine assessment but not a multi-instance production deployment. Salary data is only reported when returned by the source; current advanced salary comparability/percentile coverage is a known gap documented in the audit.
+MarketScout also pauses before external retrieval when approval is enabled. Users may approve or submit a constrained plan edit, making expected API usage visible before quota is consumed. Completed sessions cannot be resumed accidentally.
 
-## What’s next
+## 3. Failure modes
 
-Before submission, add evidence/confidence fields to the brief, salary percentiles and currency/period controls, skill aliases and relevance checks, and genuine clear/ambiguous sample bundles. For deployment, use durable managed checkpoint storage, explicit CORS/environment configuration, and retain the API cache/rate-limit safeguards.
+The workflow is bounded. When validated postings are below the configured threshold, conditional routing refines the plan at most twice: first by removing the experience keyword, then by broadening location with a warning. If results remain limited, it generates a transparent partial report. Network failures, invalid credentials, rate limits, malformed tool responses, and unavailable Gemini structured output become sanitized errors or warnings rather than leaked provider messages.
+
+Records are deduplicated by job ID or source URL and checked against confirmed role, location, and experience evidence. Confirmed mismatches are excluded; uncertain records remain identified. Missing salaries are never inferred. Salary averages, median, p25, and p75 require one known currency; periods are not normalized because the source schema lacks a reliable period field. Boundary-aware skill matching merges Postgres and PostgreSQL without counting Java inside JavaScript. Job descriptions are untrusted Gemini input.
+
+## 4. What's next
+
+The next assessment-focused improvement is adding confidence labels, supporting-posting counts, and a qualified hiring outlook to the brief. For scale, analysis should batch datasets above 200 postings with tested LangGraph `Send` aggregation while retaining correct deduplication and percentiles. Production deployment would replace local SQLite with managed durable persistence, retain cache and rate-limit controls, add observability, and use environment-specific CORS and secrets management. Future capabilities include richer skill ontologies, recency analysis, preference memory, and comparable-session analysis.
